@@ -90,6 +90,9 @@ ACTIVITIES = {
     "morning": ["сидит у миски и выразительно смотрит на тебя",
                 "ходит за тобой хвостиком и требовательно мяукает",
                 "сидит на твоей подушке и ждёт завтрака"],
+    "morning_fed": ["умывается после завтрака",
+                    "довольно щурится на подоконнике",
+                    "дремлет у тебя на коленях"],
     "day": ["спит на подоконнике на своей подушке",
             "спит на батарее",
             "дремлет на подоконнике в солнечном пятне",
@@ -137,6 +140,8 @@ def current_activity(state: dict, now: float) -> str:
         key = "night_active" if s["energy"] >= 40 else "night_sleep"
     elif s["energy"] < 15 and period != "morning":
         key = "tired"
+    elif period == "morning" and s["satiety"] >= 70:
+        key = "morning_fed"  # утром, но уже позавтракал — не «требует еды»
     else:
         key = period
     bucket = int(now // 1200)  # одно занятие на 20 минут, чтобы не прыгало при обновлении
@@ -797,6 +802,16 @@ def public_state(state: dict, now: float) -> dict:
 # ---------------------------------------------------------------------------
 app = FastAPI(title="Черныш — живой собеседник")
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+
+
+@app.middleware("http")
+async def always_fresh_page(request: Request, call_next):
+    """Браузер всегда сверяет страницу, стили и скрипт с сервером —
+    после обновления кода не нужно жать Ctrl+F5 (неизменённые файлы всё равно не перекачиваются)."""
+    response = await call_next(request)
+    if request.url.path == "/" or request.url.path.startswith("/static/"):
+        response.headers["Cache-Control"] = "no-cache"
+    return response
 
 
 class ChatIn(BaseModel):

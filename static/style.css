@@ -481,17 +481,22 @@ button:disabled, input:disabled, select:disabled { opacity: 0.55; cursor: wait; 
 }
 
 /* --- Утренний ритуал: бодается и мнёт лапками --- */
-[data-mood="ritual"] .eyes-open { display: none; }
+/* Кот тянется к ногам хозяина, бодается в них, мнёт лапками и требует «мяу!» */
+[data-mood="ritual"] .eyes-open,
+[data-mood="ritual"] .mouth { display: none; }
+[data-mood="ritual"] .legs,
 [data-mood="ritual"] .eyes-happy,
-[data-mood="ritual"] .mrr { display: inline; }
-[data-mood="ritual"] .mrr { animation: float-word 2.4s ease-in-out infinite; }
+[data-mood="ritual"] .mouth-open,
+[data-mood="ritual"] .meow { display: inline; }
+[data-mood="ritual"] .meow { animation: word 2.4s ease-in-out infinite; }
+[data-mood="ritual"] .cat-move { transform: translateX(16px); }
 [data-mood="ritual"] .head { animation: headbutt 1.2s ease-in-out infinite; }
 [data-mood="ritual"] .paw-l { animation: knead 0.6s ease-in-out infinite; }
 [data-mood="ritual"] .paw-r { animation: knead 0.6s ease-in-out 0.3s infinite; }
 @keyframes headbutt {
-  0%, 100% { transform: rotate(0) translate(0, 0); }
-  45% { transform: rotate(-12deg) translate(-8px, 6px); }
-  60% { transform: rotate(-9deg) translate(-6px, 4px); }
+  0%, 100% { transform: rotate(6deg) translate(4px, 0); }
+  45% { transform: rotate(14deg) translate(12px, 6px); }
+  60% { transform: rotate(11deg) translate(10px, 4px); }
 }
 @keyframes knead { 0%, 100% { transform: translateY(0); } 50% { transform: translateY(-7px) scale(1.05, 0.9); } }
 
