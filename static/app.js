@@ -135,7 +135,9 @@ async function api(path, body) {
       const data = await res.json();
       if (typeof data.detail === "string") message = data.detail;
     } catch (_) { /* ответ не JSON — оставляем общее сообщение */ }
-    throw new Error(message);
+    const error = new Error(message);
+    error.status = res.status;   // 429 — превышен лимит сообщений в час
+    throw error;
   }
   return res.json();
 }
@@ -394,8 +396,13 @@ async function sendMessage(text) {
     speak(data.reply);
   } catch (err) {
     hideTyping();
-    setSpeech("*непонимающе моргает*");
-    addMessage("system", `⚠️ ${err.message}`);
+    if (err.status === 429) {          // лимит: кот сам говорит, что устал
+      setSpeech(err.message);
+      addMessage("system", `⏳ ${err.message}`);
+    } else {
+      setSpeech("*непонимающе моргает*");
+      addMessage("system", `⚠️ ${err.message}`);
+    }
   } finally {
     setBusy(false);
     el.input.focus();

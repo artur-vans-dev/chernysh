@@ -2,7 +2,8 @@
 Черныш («Будашка») — живой собеседник.
 
 Сервер на FastAPI:
-  * хранит состояние кота в state.json (шкалы, веса, журнал, история чата);
+  * у каждого посетителя свой кот (cookie) — состояние в cats/<id>.json (шкалы, веса, журнал, чат);
+  * ограничивает число сообщений в час, чтобы чужие люди не съели лимит Gemini;
   * живёт по реальному времени: сытость и бодрость снижаются, есть утро/день/вечер/ночь;
   * анализирует тон сообщений и адаптирует «веса» под поведение хозяина;
   * отвечает через Google Gemini, а без ключа или при ошибке — заготовленными фразами.
@@ -15,14 +16,16 @@ import json
 import os
 import random
 import re
+import secrets
 import threading
 import time
+from collections import deque
 from datetime import datetime
 from pathlib import Path
 from typing import Literal
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from starlette.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
@@ -33,9 +36,27 @@ from pydantic import BaseModel, Field
 # ---------------------------------------------------------------------------
 BASE_DIR = Path(__file__).resolve().parent
 STATIC_DIR = BASE_DIR / "static"
-STATE_FILE = BASE_DIR / "state.json"
+CATS_DIR = BASE_DIR / "cats"              # у каждого посетителя свой кот: cats/<id>.json
+LEGACY_STATE_FILE = BASE_DIR / "state.json"  # старый «общий» кот — достанется первому посетителю
 
 load_dotenv(BASE_DIR / ".env")
+
+
+def _env_int(name: str, default: int) -> int:
+    try:
+        return int(os.getenv(name, "").strip() or default)
+    except ValueError:
+        return default
+
+
+# Посетители и защита от перерасхода Gemini (всё можно поменять в .env)
+COOKIE_NAME = "chernysh_id"
+COOKIE_SECURE = os.getenv("COOKIE_SECURE", "0").strip() == "1"   # на сервере с HTTPS — 1
+MESSAGES_PER_HOUR = _env_int("MESSAGES_PER_HOUR", 30)        # сообщений коту в час с одного посетителя
+IP_MESSAGES_PER_HOUR = _env_int("IP_MESSAGES_PER_HOUR", 60)  # с одного IP (если чистят cookie)
+ACTIONS_PER_HOUR = _env_int("ACTIONS_PER_HOUR", 120)         # кнопок в час с одного посетителя
+GEMINI_DAILY_LIMIT = _env_int("GEMINI_DAILY_LIMIT", 1000)    # запросов к Gemini в сутки на всех
+CAT_TTL_DAYS = _env_int("CAT_TTL_DAYS", 30)                  # кот без визитов столько дней — удаляется
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 # gemini-2.5-flash больше не выдаётся новым ключам (Google отвечает 404 и советует эту модель)
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "").strip() or "gemini-3.5-flash-lite"
@@ -155,9 +176,46 @@ def is_morning_ritual(state: dict, now: float) -> bool:
 
 
 # ---------------------------------------------------------------------------
-# 3. Хранение состояния в state.json
+# 3. Хранение состояния: у каждого посетителя свой файл cats/<id>.json
 # ---------------------------------------------------------------------------
-_lock = threading.Lock()
+VISITOR_ID_RE = re.compile(r"^[A-Za-z0-9_-]{20,64}$")   # только такие id — никаких «../» в пути
+_locks_guard = threading.Lock()
+_visitor_locks: dict[str, threading.Lock] = {}
+
+
+def visitor_lock(vid: str) -> threading.Lock:
+    """Свой замок на каждого кота: пока Gemini думает над ответом одному гостю, другие не ждут."""
+    with _locks_guard:
+        if len(_visitor_locks) > 5000:   # не копим замки бесконечно
+            for key in [k for k, lock in _visitor_locks.items() if not lock.locked()]:
+                del _visitor_locks[key]
+        return _visitor_locks.setdefault(vid, threading.Lock())
+
+
+def state_path(vid: str) -> Path:
+    return CATS_DIR / f"{vid}.json"
+
+
+def cat_exists(vid: str) -> bool:
+    return state_path(vid).exists()
+
+
+_last_cleanup = 0.0
+
+
+def cleanup_old_cats(now: float) -> None:
+    """Раз в час удаляем котов, которых не навещали CAT_TTL_DAYS дней, — чтобы диск не забивался."""
+    global _last_cleanup
+    if now - _last_cleanup < 3600:
+        return
+    _last_cleanup = now
+    limit = now - CAT_TTL_DAYS * 86400
+    for path in CATS_DIR.glob("*.json"):
+        try:
+            if path.stat().st_mtime < limit:
+                path.unlink()
+        except OSError:
+            pass
 
 
 def new_state(now: float) -> dict:
@@ -176,11 +234,12 @@ def new_state(now: float) -> dict:
     }
 
 
-def load_state(now: float) -> dict:
-    if not STATE_FILE.exists():
+def load_state(vid: str, now: float) -> dict:
+    path = state_path(vid)
+    if not path.exists():
         return new_state(now)
     try:
-        data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8"))
         base = new_state(now)
         for key, value in base.items():          # дополняем недостающие поля
             data.setdefault(key, value)
@@ -195,21 +254,36 @@ def load_state(now: float) -> dict:
         return state
 
 
-def save_state(state: dict) -> None:
+def save_state(vid: str, state: dict) -> None:
+    CATS_DIR.mkdir(exist_ok=True)
+    path = state_path(vid)
     text = json.dumps(state, ensure_ascii=False, indent=2)
-    tmp = STATE_FILE.with_suffix(".tmp")
+    tmp = path.with_suffix(".tmp")
     tmp.write_text(text, encoding="utf-8")
     # Атомарная замена: файл не испортится при сбое. На Windows замена может быть
-    # ненадолго запрещена, если state.json в этот момент читает редактор или антивирус —
+    # ненадолго запрещена, если файл в этот момент читает редактор или антивирус —
     # тогда пробуем ещё несколько раз, а в крайнем случае пишем напрямую.
     for _ in range(10):
         try:
-            os.replace(tmp, STATE_FILE)
-            return
+            os.replace(tmp, path)
+            break
         except PermissionError:
             time.sleep(0.05)
-    STATE_FILE.write_text(text, encoding="utf-8")
-    tmp.unlink(missing_ok=True)
+    else:
+        path.write_text(text, encoding="utf-8")
+        tmp.unlink(missing_ok=True)
+    cleanup_old_cats(time.time())
+
+
+def adopt_legacy_cat(vid: str) -> None:
+    """Если остался старый общий state.json (версия «один кот на всех») — он достаётся
+    первому посетителю, чтобы хозяин не потерял своего кота после обновления."""
+    if LEGACY_STATE_FILE.exists() and not cat_exists(vid):
+        CATS_DIR.mkdir(exist_ok=True)
+        try:
+            os.replace(LEGACY_STATE_FILE, state_path(vid))
+        except OSError:
+            pass
 
 
 # ---------------------------------------------------------------------------
@@ -676,6 +750,20 @@ def build_prompt(state: dict, now: float, analysis: dict, ritual: bool) -> str:
 
 
 _gemini_client = None
+_gemini_day = {"date": "", "count": 0}
+_gemini_day_lock = threading.Lock()
+
+
+def _gemini_quota_ok() -> bool:
+    """Общий предел запросов к Gemini в сутки — чтобы чужие люди не съели лимит ключа."""
+    today = datetime.now().strftime("%Y-%m-%d")
+    with _gemini_day_lock:
+        if _gemini_day["date"] != today:
+            _gemini_day.update(date=today, count=0)
+        if _gemini_day["count"] >= GEMINI_DAILY_LIMIT:
+            return False
+        _gemini_day["count"] += 1
+        return True
 
 
 def _call_gemini(contents, config_kwargs: dict, empty_ok: bool = False) -> tuple[str | None, str]:
@@ -683,6 +771,8 @@ def _call_gemini(contents, config_kwargs: dict, empty_ok: bool = False) -> tuple
     global _gemini_client
     if not GEMINI_API_KEY:
         return None, "ключ GEMINI_API_KEY не задан в .env"
+    if not _gemini_quota_ok():
+        return None, "на сегодня исчерпан дневной лимит ответов через Gemini"
     for attempt in (1, 2):  # при разовом сбое связи — одна повторная попытка
         try:
             from google import genai
@@ -814,6 +904,60 @@ async def always_fresh_page(request: Request, call_next):
     return response
 
 
+def visitor(request: Request, response: Response) -> str:
+    """Кто пришёл: id посетителя из cookie. Новому гостю — новый id и, значит, свой кот."""
+    vid = request.cookies.get(COOKIE_NAME, "")
+    if not VISITOR_ID_RE.match(vid):
+        vid = secrets.token_urlsafe(24)
+        adopt_legacy_cat(vid)
+    # каждый визит продлевает cookie на год; JavaScript её не видит (httponly)
+    response.set_cookie(COOKIE_NAME, vid, max_age=365 * 86400, httponly=True,
+                        samesite="lax", secure=COOKIE_SECURE)
+    return vid
+
+
+_hits: dict[str, deque] = {}
+_hits_lock = threading.Lock()
+HOUR = 3600
+
+
+def take_turn(limits: list[tuple[str, int]], now: float) -> int:
+    """Скользящее окно в 1 час. Возвращает 0, если можно, иначе — сколько секунд ждать."""
+    with _hits_lock:
+        if len(_hits) > 20000:   # чистим тех, кто давно не заходил
+            for key in [k for k, q in _hits.items() if not q or q[-1] <= now - HOUR]:
+                del _hits[key]
+        wait = 0
+        for key, limit in limits:
+            q = _hits.setdefault(key, deque())
+            while q and q[0] <= now - HOUR:
+                q.popleft()
+            if len(q) >= limit:
+                wait = max(wait, int(q[0] + HOUR - now) + 1)
+        if wait:
+            return wait
+        for key, _ in limits:
+            _hits[key].append(now)
+        return 0
+
+
+LIMIT_TEXTS = {
+    "chat": "*зевает и сворачивается клубком* Черныш устал болтать: не больше {n} сообщений в час. "
+            "Загляни через {m} мин.",
+    "voice": "*прижимает уши* Черныш устал слушать: не больше {n} голосовых в час. Загляни через {m} мин.",
+    "action": "*прячется под диван* Слишком много суеты: не больше {n} действий в час. "
+              "Загляни через {m} мин.",
+}
+
+
+def check_limit(kind: str, vid: str, request: Request, per_visitor: int, per_ip: int) -> None:
+    ip = request.client.host if request.client else "unknown"
+    wait = take_turn([(f"{kind}:v:{vid}", per_visitor), (f"{kind}:ip:{ip}", per_ip)], time.time())
+    if wait:
+        raise HTTPException(status_code=429,
+                            detail=LIMIT_TEXTS[kind].format(n=per_visitor, m=max(1, (wait + 59) // 60)))
+
+
 class ChatIn(BaseModel):
     message: str = Field(min_length=1, max_length=500)
 
@@ -832,24 +976,26 @@ def index():
 
 
 @app.get("/api/state")
-def get_state():
+def get_state(vid: str = Depends(visitor)):
     now = time.time()
-    with _lock:
-        state = load_state(now)
+    with visitor_lock(vid):
+        state = load_state(vid, now)
         changes: list = []
         process_time(state, now, changes)
-        save_state(state)
+        if cat_exists(vid):   # просто заглянувших (и поисковых роботов) на диск не пишем
+            save_state(vid, state)
         return {"changes": changes, "state": public_state(state, now)}
 
 
 @app.post("/api/chat")
-def chat(body: ChatIn):
+def chat(body: ChatIn, request: Request, vid: str = Depends(visitor)):
     text = body.message.strip()
     if not text:
         raise HTTPException(status_code=400, detail="Пустое сообщение")
+    check_limit("chat", vid, request, MESSAGES_PER_HOUR, IP_MESSAGES_PER_HOUR)
     now = time.time()
-    with _lock:
-        state = load_state(now)
+    with visitor_lock(vid):
+        state = load_state(vid, now)
         changes: list = []
         process_time(state, now, changes)
 
@@ -873,7 +1019,7 @@ def chat(body: ChatIn):
                 add_event(state, now, "😌 Черныш перестал дуться", changes)
 
         state["last_mode"], state["last_mode_note"] = mode, note
-        save_state(state)
+        save_state(vid, state)
         return {"reply": reply, "mode": mode, "mode_note": note,
                 "analysis": {"tone": analysis["tone"], "tone_label": analysis["tone_label"],
                              "found": analysis["found"]},
@@ -881,10 +1027,11 @@ def chat(body: ChatIn):
 
 
 @app.post("/api/action")
-def action(body: ActionIn):
+def action(body: ActionIn, request: Request, vid: str = Depends(visitor)):
+    check_limit("action", vid, request, ACTIONS_PER_HOUR, ACTIONS_PER_HOUR * 2)
     now = time.time()
-    with _lock:
-        state = load_state(now)
+    with visitor_lock(vid):
+        state = load_state(vid, now)
         changes: list = []
         process_time(state, now, changes)
         handler, label = ACTIONS[body.action]
@@ -892,26 +1039,26 @@ def action(body: ActionIn):
         reply = _pick(ACTION_REPLIES[reply_key], _last_cat_text(state))
         add_history(state, "user", label, now, kind="action")
         add_history(state, "cat", reply, now)
-        save_state(state)
+        save_state(vid, state)
         return {"reply": reply, "mode": "action", "changes": changes, "state": public_state(state, now)}
 
 
 @app.post("/api/reset")
-def reset():
+def reset(vid: str = Depends(visitor)):
     now = time.time()
-    with _lock:
+    with visitor_lock(vid):
         state = new_state(now)
         changes: list = []
         add_event(state, now, "🔄 Черныша сбросили: все шкалы и веса — начальные", changes)
-        save_state(state)
+        save_state(vid, state)
         return {"changes": changes, "state": public_state(state, now)}
 
 
 @app.post("/api/time")
-def set_time(body: TimeIn):
+def set_time(body: TimeIn, vid: str = Depends(visitor)):
     now = time.time()
-    with _lock:
-        state = load_state(now)
+    with visitor_lock(vid):
+        state = load_state(vid, now)
         changes: list = []
         process_time(state, now, changes)
         state["time_override"] = body.period
@@ -920,24 +1067,24 @@ def set_time(body: TimeIn):
         else:
             text = f"🕒 Для проверки включено время суток: {PERIODS[body.period]['label']}"
         add_event(state, now, text, changes)
-        save_state(state)
+        save_state(vid, state)
         return {"changes": changes, "state": public_state(state, now)}
 
 
 @app.post("/api/skip")
-def skip_time():
+def skip_time(vid: str = Depends(visitor)):
     """Для проверки: «промотать» 2 часа — как будто хозяина не было дома."""
     now = time.time()
     shift = 2 * 3600
-    with _lock:
-        state = load_state(now)
+    with visitor_lock(vid):
+        state = load_state(vid, now)
         changes: list = []
         state["last_update"] -= shift
         for key in state["last_used"]:
             state["last_used"][key] -= shift
         add_event(state, now, "⏩ Для проверки промотали 2 часа", changes)
         process_time(state, now, changes)
-        save_state(state)
+        save_state(vid, state)
         return {"changes": changes, "state": public_state(state, now)}
 
 
@@ -947,10 +1094,11 @@ MAX_AUDIO_BYTES = 5 * 1024 * 1024
 
 
 @app.post("/api/transcribe")
-async def transcribe(request: Request):
+async def transcribe(request: Request, vid: str = Depends(visitor)):
     """Запасной голосовой ввод: страница присылает запись, Gemini возвращает текст.
     Нужен, когда браузер не умеет распознавать речь сам (Firefox, Яндекс Браузер, Opera…)."""
     data = await request.body()  # сначала дочитываем, иначе соединение оборвётся без ответа
+    check_limit("voice", vid, request, MESSAGES_PER_HOUR, IP_MESSAGES_PER_HOUR)
     mime = request.headers.get("content-type", "").split(";")[0].strip().lower()
     if mime not in AUDIO_TYPES:
         raise HTTPException(status_code=415, detail="Нужна аудиозапись (WAV, MP3, OGG…)")
@@ -970,5 +1118,7 @@ async def transcribe(request: Request):
 if __name__ == "__main__":
     import uvicorn
 
-    print("Черныш проснулся: откройте http://127.0.0.1:8000")
-    uvicorn.run("main:app", host="127.0.0.1", port=8000)
+    port = _env_int("PORT", 8000)
+    print(f"Черныш проснулся: откройте http://127.0.0.1:{port}")
+    # proxy_headers: за Nginx настоящий IP посетителя приходит в X-Forwarded-For (нужно для лимитов)
+    uvicorn.run("main:app", host="127.0.0.1", port=port, proxy_headers=True, forwarded_allow_ips="127.0.0.1")

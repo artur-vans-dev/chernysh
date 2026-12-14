@@ -4,6 +4,7 @@
 # Локальное состояние кота
 state.json
 state.tmp
+cats/
 
 # Python
 __pycache__/
