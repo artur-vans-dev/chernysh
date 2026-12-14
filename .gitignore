@@ -1,0 +1,12 @@
+# Секреты — никогда не публикуем
+.env
+
+# Локальное состояние кота
+state.json
+state.tmp
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
